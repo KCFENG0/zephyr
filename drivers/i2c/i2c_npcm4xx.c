@@ -51,6 +51,8 @@ LOG_MODULE_REGISTER(i2c_npcm4xx, LOG_LEVEL_ERR);
 #define I2C_BUS_IDLE_TIME_US 50
 #define I2C_BUS_IDLE_POLL_US 5
 
+#define I2C_NPCM4XX_SMBUS_BLOCK_MAX 32
+
 /* I2C operation state */
 enum i2c_npcm4xx_oper_state {
 	I2C_NPCM4XX_OPER_STA_IDLE,
@@ -100,6 +102,9 @@ struct i2c_npcm4xx_data {
 	uint8_t rx_buf[CONFIG_I2C_MAX_TX_SIZE];
 	uint8_t tx_buf[CONFIG_I2C_MAX_RX_SIZE];
 	uint8_t *rx_msg_buf;
+	bool rx_recv_len; /* read msg starts with a byte count */
+	bool rx_len_known; /* the SMBus block byte count has been read and validated */
+	uint16_t rx_cap; /* capacity of the caller's buffer when rx_recv_len */
 	int err_code;
 	bool lost_bus; /* the pending master transfer lost arbitration */
 	struct i2c_slave_config *slave_cfg[I2C_SLAVE_NUM];
@@ -580,6 +585,30 @@ static void i2c_npcm4xx_master_isr(const struct device *dev)
 		} else if (data->master_oper_state == I2C_NPCM4XX_OPER_STA_WRITE) {
 			/* Set DMA register to send data */
 			i2c_npcm4xx_start_DMA(dev, (uint32_t)data->tx_buf, data->tx_cnt);
+		} else if (data->master_oper_state == I2C_NPCM4XX_OPER_STA_READ &&
+			   data->rx_recv_len && !data->rx_len_known) {
+			/* SMBus block read: the byte-count byte has arrived in
+			 * single-byte (non-DMA) mode. Clamp it to the SMBus max
+			 * and the caller's buffer capacity, then arm DMA for the
+			 * data phase.
+			 */
+			uint8_t count = inst->SMBnSDA;
+
+			if (count < 1) {
+				count = 1;
+			}
+			if (count > I2C_NPCM4XX_SMBUS_BLOCK_MAX) {
+				count = I2C_NPCM4XX_SMBUS_BLOCK_MAX;
+			}
+			if ((uint16_t)count + 1 > data->rx_cap) {
+				count = (uint8_t)(data->rx_cap - 1);
+			}
+
+			data->rx_buf[0] = count;
+			data->rx_len_known = true;
+			data->rx_cnt = 1 + count;
+			i2c_npcm4xx_DMA_lastbyte(dev);
+			i2c_npcm4xx_start_DMA(dev, (uint32_t)(data->rx_buf + 1), count);
 		} else {
 			/* Error */
 		}
@@ -590,9 +619,19 @@ static void i2c_npcm4xx_master_isr(const struct device *dev)
 	/* --------------------------------------------- */
 	if (inst->SMBnST & BIT(NPCM4XX_SMBnST_STASTR)) {
 		if (data->master_oper_state == I2C_NPCM4XX_OPER_STA_READ) {
-			/* Set DMA register to read data */
-			i2c_npcm4xx_DMA_lastbyte(dev);
-			i2c_npcm4xx_start_DMA(dev, (uint32_t)data->rx_buf, data->rx_cnt);
+			if (data->rx_recv_len && !data->rx_len_known) {
+				/* SMBus block read: the byte count is not yet
+				 * known, so it must be received in single-byte
+				 * mode (the NPCM4XX DMA engine only supports one
+				 * DMA_EN per START condition). SDAST will fire
+				 * once that byte arrives; DMA is armed afterwards
+				 * for the data phase.
+				 */
+			} else {
+				/* Set DMA register to read data */
+				i2c_npcm4xx_DMA_lastbyte(dev);
+				i2c_npcm4xx_start_DMA(dev, (uint32_t)data->rx_buf, data->rx_cnt);
+			}
 		} else if (data->master_oper_state == I2C_NPCM4XX_OPER_STA_QUICK) {
 			i2c_npcm4xx_stop(dev);
 			data->master_oper_state = I2C_NPCM4XX_OPER_STA_IDLE;
@@ -633,7 +672,9 @@ static void i2c_npcm4xx_master_isr(const struct device *dev)
 			int i;
 			i2c_npcm4xx_stop(dev);
 			data->master_oper_state = I2C_NPCM4XX_OPER_STA_IDLE;
-			data->rx_cnt = i2c_npcm4xx_get_DMA_cnt(dev);
+			if (!data->rx_recv_len) {
+				data->rx_cnt = i2c_npcm4xx_get_DMA_cnt(dev);
+			}
 			i2c_npcm4xx_notify(dev, 0);
 		}
 		/* Clear DMA flag */
@@ -1221,7 +1262,8 @@ static int i2c_npcm4xx_configure(const struct device *dev, uint32_t dev_config)
 }
 
 static int i2c_npcm4xx_combine_msg(const struct device *dev,
-				   struct i2c_msg *msgs, uint8_t num_msgs)
+				   struct i2c_msg *msgs, uint8_t num_msgs,
+				   struct i2c_msg **rx_msg)
 {
 	struct i2c_npcm4xx_data *const data = I2C_DRV_DATA(dev);
 	uint8_t step = 0;
@@ -1244,8 +1286,25 @@ static int i2c_npcm4xx_combine_msg(const struct device *dev,
 				return -1;
 			}
 			step = 1;
-			data->rx_cnt = msg->len;
+			*rx_msg = msg;
 			data->rx_msg_buf = msg->buf;
+			if (msg->flags & I2C_MSG_RECV_LEN) {
+				/* SMBus block read: msg->len is the buffer
+				 * capacity (byte count + data). Only read the
+				 * leading byte count for now; the ISR arms a
+				 * second DMA for the data once it knows N.
+				 */
+				if (msg->len < 2 || msg->len > sizeof(data->rx_buf)) {
+					return -1;
+				}
+				data->rx_recv_len = true;
+				data->rx_len_known = false;
+				data->rx_cap = (uint16_t)msg->len;
+				data->rx_cnt = 1;
+			} else {
+				data->rx_recv_len = false;
+				data->rx_cnt = msg->len;
+			}
 		}
 	}
 	return 0;
@@ -1298,6 +1357,7 @@ static int i2c_npcm4xx_transfer(const struct device *dev, struct i2c_msg *msgs,
 	struct i2c_reg *const inst = I2C_INSTANCE(dev);
 	const struct i2c_npcm4xx_config *const config = I2C_DRV_CONFIG(dev);
 	struct i2c_npcm4xx_data *const data = I2C_DRV_DATA(dev);
+	struct i2c_msg *rx_msg = NULL;
 	int i, ret, retry;
 	bool bus_busy, slave_active;
 
@@ -1353,11 +1413,13 @@ static int i2c_npcm4xx_transfer(const struct device *dev, struct i2c_msg *msgs,
 	/* prepare data to transfer */
 	data->rx_cnt = 0;
 	data->tx_cnt = 0;
+	data->rx_recv_len = false;
+	data->rx_len_known = false;
 	data->dev_addr = addr << 1;
 	data->master_oper_state = I2C_NPCM4XX_OPER_STA_START;
 	data->err_code = 0;
 	data->lost_bus = false;
-	if (i2c_npcm4xx_combine_msg(dev, msgs, num_msgs) < 0) {
+	if (i2c_npcm4xx_combine_msg(dev, msgs, num_msgs, &rx_msg) < 0) {
 		/* restore slave addr setting */
 		for (i = 0; i < I2C_SLAVE_NUM; i++) {
 			i2c_conf_slave(dev, i, data->value[i]);
@@ -1402,6 +1464,12 @@ static int i2c_npcm4xx_transfer(const struct device *dev, struct i2c_msg *msgs,
 
 	if (data->rx_cnt != 0) {
 		gdma_memcpy_u8(data->rx_msg_buf, data->rx_buf, data->rx_cnt);
+		if (data->rx_recv_len && ret == 0) {
+			/* report the actual length back to the caller, Linux
+			 * I2C_M_RECV_LEN style (byte count + data).
+			 */
+			rx_msg->len = data->rx_cnt;
+		}
 	}
 
 

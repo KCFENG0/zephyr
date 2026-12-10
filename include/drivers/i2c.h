@@ -91,7 +91,7 @@ extern "C" {
 
 /* length will be first received byte */
 
-#define I2C_MSG_RECV_LEN		0x0400	
+#define I2C_MSG_RECV_LEN		BIT(4)
 
 /**
  * @brief One I2C Message.
