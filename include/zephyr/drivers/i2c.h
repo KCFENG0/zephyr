@@ -167,6 +167,10 @@ struct i2c_dt_spec {
  * @note Not all SoC I2C implementations support this feature. */
 #define I2C_MSG_ADDR_10_BITS		BIT(3)
 
+/** SMBus Block Read length-byte handling for this (read) message.
+ */
+#define I2C_MSG_RECV_LEN		BIT(4)
+
 /**
  * @brief One I2C Message.
  *
